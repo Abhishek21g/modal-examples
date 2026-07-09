@@ -25,6 +25,7 @@
 import json
 import socket
 import subprocess
+import time
 from typing import Any
 
 import aiohttp
@@ -121,6 +122,9 @@ vllm_image = vllm_image.env(
     {
         "VLLM_SERVER_DEV_MODE": "1",  # allow use of "Sleep Mode"
         "TORCHINDUCTOR_COMPILE_THREADS": "1",  # improve compatibility with snapshots
+        # Stabilize NCCL after GPU snapshot restore (modal-examples#1558).
+        "NCCL_ASYNC_ERROR_HANDLING": "1",
+        "TORCH_NCCL_BLOCKING_WAIT": "1",
     }
 )
 
@@ -149,14 +153,17 @@ def wake_up():
 # Ther first, `wait_ready`, busy-polls the server until it is live.
 
 
-def wait_ready(proc: subprocess.Popen):
-    while True:
+def wait_ready(proc: subprocess.Popen, timeout: int = 10 * MINUTES):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
         try:
+            if proc.poll() is not None:
+                raise RuntimeError(f"vLLM exited with {proc.returncode}")
             socket.create_connection(("localhost", VLLM_PORT), timeout=1).close()
             return
         except OSError:
-            if proc.poll() is not None:
-                raise RuntimeError(f"vLLM exited with {proc.returncode}")
+            time.sleep(1)
+    raise TimeoutError(f"vLLM server not ready within {timeout} seconds")
 
 
 # Once the server is live, we `warmup` inference with a few requests.
@@ -206,6 +213,11 @@ def warmup():
 
 # Finally, we connect the vLLM server to the Internet
 # using the [`modal.web_server`](https://modal.com/docs/guide/webhooks#non-asgi-web-servers) decorator.
+
+
+# GPU snapshots serialize container memory, but Modal Volumes are mounted via 9p and
+# can be stale immediately after restore. Commit compilation artifacts before the
+# snapshot is taken and reload Volume mounts before waking vLLM (modal-examples#1558).
 
 
 @app.cls(
@@ -281,8 +293,14 @@ class VllmServer:
 
         sleep()
 
+        # Persist torch.compile / vLLM cache files to the Volume before snapshotting.
+        vllm_cache_vol.commit()
+
     @modal.enter(snap=False)
     def wake_up(self):
+        # Refresh 9p Volume metadata after GPU memory snapshot restore.
+        hf_cache_vol.reload()
+        vllm_cache_vol.reload()
         wake_up()
         wait_ready(self.vllm_proc)
 
